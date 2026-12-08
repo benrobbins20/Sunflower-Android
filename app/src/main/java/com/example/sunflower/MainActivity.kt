@@ -25,20 +25,23 @@ class MainActivity : ComponentActivity() {
     private var moving by mutableStateOf(false)
     private var commandPending by mutableStateOf(false)
     private var positionsSynced by mutableStateOf(false)
+    private var manualMode by mutableStateOf(false)   // firmware Mode: false = auto tracker, true = app steers
 
     private var h1Position by mutableStateOf(0)
     private var h2Position by mutableStateOf(0)
 
     // Null means no valid measurement is currently available.
-    // Firmware units: V, A, W; photodiodes are in V.
+    // Firmware units: mV, mA, mW; photodiodes are in mV.
     private var solarMeasurements by mutableStateOf<FloatArray?>(null)
     private var photodiodeMeasurements by mutableStateOf<FloatArray?>(null)
 
-    private val h1Min = 1100
-    private val h1Max = 1900
-    private val h2Min = 600
-    private val h2Max = 900
-    private val stepSize = 50
+    // Servo angles in degrees (firmware Servo A = pan/H1, Servo B = tilt/H2).
+    // Narrow these to the linkage's safe range once the mechanism is built.
+    private val h1Min = 0
+    private val h1Max = 180
+    private val h2Min = 0
+    private val h2Max = 180
+    private val stepSize = 5
 
     private val permissions = arrayOf(
         Manifest.permission.BLUETOOTH_SCAN,
@@ -65,6 +68,7 @@ class MainActivity : ComponentActivity() {
                 if (newStatus != "Connected - Services discovered") {
                     positionsSynced = false
                     commandPending = false
+                    manualMode = false   // firmware returns to auto on disconnect
                     solarMeasurements = null
                     photodiodeMeasurements = null
                 }
@@ -76,17 +80,24 @@ class MainActivity : ComponentActivity() {
             },
             onSolarReceived = { values -> solarMeasurements = values },
             onPhotodiodesReceived = { values -> photodiodeMeasurements = values },
-            onServoWriteResult = { servoId, pulseUs, success ->
+            onServoWriteResult = { servoId, angle, success ->
                 commandPending = false
                 if (success) {
                     when (servoId) {
-                        0 -> h1Position = pulseUs
-                        1 -> h2Position = pulseUs
+                        0 -> h1Position = angle
+                        1 -> h2Position = angle
                     }
                     // Begin the original movement delay after the write completes.
                     moving = true
                 } else {
                     Toast.makeText(this, "Command submission failed", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onModeWriteResult = { manual, success ->
+                if (success) {
+                    manualMode = manual
+                } else {
+                    Toast.makeText(this, "Mode change failed", Toast.LENGTH_SHORT).show()
                 }
             }
         )
@@ -94,13 +105,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             LaunchedEffect(moving) {
                 if (moving) {
-                    delay(7000L)
+                    delay(1000L)
                     moving = false
                 }
             }
 
-            val controlsEnabled = status == "Connected - Services discovered" &&
-                    positionsSynced && !moving && !commandPending
+            val connected = status == "Connected - Services discovered" && positionsSynced
+            val controlsEnabled = connected && manualMode && !moving && !commandPending
 
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -136,6 +147,21 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(16.dp))
 
                         Text("Manual Control", style = MaterialTheme.typography.titleLarge)
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (manualMode) "Manual" else "Auto (tracking light)")
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = manualMode,
+                                onCheckedChange = { on ->
+                                    if (!bleManager.setMode(on)) {
+                                        Toast.makeText(this@MainActivity, "Mode change failed",
+                                            Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                enabled = connected && !commandPending
+                            )
+                        }
                         Spacer(Modifier.height(12.dp))
 
                         Button(
@@ -170,11 +196,11 @@ class MainActivity : ComponentActivity() {
 
                         Spacer(Modifier.height(12.dp))
                         if (positionsSynced) {
-                            Text("H1 Target: $h1Position µs")
-                            Text("H2 Target: $h2Position µs")
+                            Text("Pan (H1): $h1Position°")
+                            Text("Tilt (H2): $h2Position°")
                         } else {
-                            Text("H1 Target: Unknown")
-                            Text("H2 Target: Unknown")
+                            Text("Pan (H1): Unknown")
+                            Text("Tilt (H2): Unknown")
                         }
                         if (commandPending) Text("Sending command...")
                         if (moving) Text("Waiting for movement...")
@@ -185,9 +211,9 @@ class MainActivity : ComponentActivity() {
 
                         Text("Solar Measurements", style = MaterialTheme.typography.titleLarge)
                         Spacer(Modifier.height(8.dp))
-                        MeasurementRow("Voltage", formatValue(solarMeasurements?.getOrNull(0), "V"))
-                        MeasurementRow("Current", formatValue(solarMeasurements?.getOrNull(1)?.times(1000f), "mA"))
-                        MeasurementRow("Power", formatValue(solarMeasurements?.getOrNull(2)?.times(1000f), "mW"))
+                        MeasurementRow("Voltage", formatValue(solarMeasurements?.getOrNull(0), "mV"))
+                        MeasurementRow("Current", formatValue(solarMeasurements?.getOrNull(1), "mA"))
+                        MeasurementRow("Power", formatValue(solarMeasurements?.getOrNull(2), "mW"))
 
                         Spacer(Modifier.height(16.dp))
                         HorizontalDivider()
@@ -196,7 +222,7 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.height(8.dp))
                         for (i in 0 until 4) {
                             MeasurementRow("Photodiode ${i + 1}",
-                                formatValue(photodiodeMeasurements?.getOrNull(i), "V"))
+                                formatValue(photodiodeMeasurements?.getOrNull(i), "mV"))
                         }
                         Spacer(Modifier.height(16.dp))
                     }
@@ -219,7 +245,7 @@ class MainActivity : ComponentActivity() {
 
     private fun formatValue(value: Float?, unit: String): String {
         if (value == null || !value.isFinite()) return "-- $unit"
-        return String.format(Locale.US, "%.3f %s", value, unit)
+        return String.format(Locale.US, "%.2f %s", value, unit)
     }
 
     private fun moveServo(servoId: Int, delta: Int) {

@@ -19,7 +19,8 @@ class BleManager(
     private val onPositionsReceived: (Int, Int) -> Unit,
     private val onSolarReceived: (FloatArray?) -> Unit,
     private val onPhotodiodesReceived: (FloatArray?) -> Unit,
-    private val onServoWriteResult: (Int, Int, Boolean) -> Unit
+    private val onServoWriteResult: (Int, Int, Boolean) -> Unit,
+    private val onModeWriteResult: (Boolean, Boolean) -> Unit   // (manual, success)
 ) {
     private val bluetoothManager =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -29,20 +30,25 @@ class BleManager(
     private var bluetoothGatt: BluetoothGatt? = null
     private var scanning = false
     private var positionsSynced = false
+    private var syncedPan = 0   // Servo A angle, held while Servo B is being read
 
-    private val serviceUuid = UUID.fromString("6613e550-491e-4304-9ac1-fa356724003f")
-    private val servoUuid = UUID.fromString("b8c57cdf-9e5a-45df-89bd-5c24b039c2ce")
-    private val positionsUuid = UUID.fromString("a6f9c324-7b8e-4d51-923f-60c18e2ab745")
-    private val solarUuid = UUID.fromString("5c6dbda8-3fa5-437c-9f24-132d3069e5d9")
-    private val photodiodesUuid = UUID.fromString("dde2068c-516c-4580-8ec3-2fb67929e372")
+    // Sunflower Control service: must match Firmware/firmware/config/btconf/gatt_configuration.btconf
+    private val serviceUuid = UUID.fromString("3cdac709-8c5f-4076-b4a3-1ab13fa4a390")
+    private val servoAUuid = UUID.fromString("bb72f181-1f2d-4205-8edf-776ffd522cf4")      // pan,  u8 deg 0-180, R/W
+    private val servoBUuid = UUID.fromString("0c8fd32b-3e6f-49e1-b855-405d6a1c376e")      // tilt, u8 deg 0-180, R/W
+    private val modeUuid = UUID.fromString("e8420e6b-46e9-46ce-9bdd-bf2979cd871f")        // u8 0 = auto, 1 = manual, R/W
+    private val solarUuid = UUID.fromString("5c6dbda8-3fa5-437c-9f24-132d3069e5d9")       // 3 x f32: mV, mA, mW, R
+    private val photodiodesUuid = UUID.fromString("dde2068c-516c-4580-8ec3-2fb67929e372") // 4 x f32: mV, R
 
-    private data class ServoCommand(val id: Int, val pulseUs: Int)
+    private data class ServoCommand(val id: Int, val angle: Int)   // id 0 = Servo A (pan), 1 = Servo B (tilt)
 
     // All GATT scheduling and UI callbacks run on the main thread.
     // Only one operation may be outstanding until its callback arrives.
     private var activeRead: UUID? = null
     private var activeWrite: ServoCommand? = null
     private var pendingWrite: ServoCommand? = null
+    private var pendingMode: Boolean? = null       // manual switch value waiting to be written
+    private var activeModeWrite: Boolean? = null   // Mode write in flight
     private var nextTelemetryRead: UUID? = null
 
     private val telemetryTask = Runnable {
@@ -152,7 +158,7 @@ class BleManager(
                     }
                 }
                 updateStatus("Connected - Synchronizing positions")
-                if (!startRead(gatt, positionsUuid)) {
+                if (!startRead(gatt, servoAUuid)) {
                     releaseConnection("Position sync failed")
                 }
             }
@@ -186,13 +192,24 @@ class BleManager(
             status: Int
         ) {
             handler.post {
-                if (gatt !== bluetoothGatt || characteristic.uuid != servoUuid) return@post
-                val command = activeWrite ?: return@post
-                handler.removeCallbacks(operationTimeout)
-                activeWrite = null
-                Log.d("SunflowerBLE", "Write status: $status")
-                onServoWriteResult(command.id, command.pulseUs,
-                    status == BluetoothGatt.GATT_SUCCESS)
+                if (gatt !== bluetoothGatt) return@post
+                Log.d("SunflowerBLE", "Write ${characteristic.uuid} status: $status")
+                when (characteristic.uuid) {
+                    servoAUuid, servoBUuid -> {
+                        val command = activeWrite ?: return@post
+                        handler.removeCallbacks(operationTimeout)
+                        activeWrite = null
+                        onServoWriteResult(command.id, command.angle,
+                            status == BluetoothGatt.GATT_SUCCESS)
+                    }
+                    modeUuid -> {
+                        val manual = activeModeWrite ?: return@post
+                        handler.removeCallbacks(operationTimeout)
+                        activeModeWrite = null
+                        onModeWriteResult(manual, status == BluetoothGatt.GATT_SUCCESS)
+                    }
+                    else -> return@post
+                }
                 processNextOperation()
             }
         }
@@ -226,23 +243,28 @@ class BleManager(
             activeRead = null
 
             when (uuid) {
-                positionsUuid -> {
-                    if (status != BluetoothGatt.GATT_SUCCESS || value.size != 4) {
+                servoAUuid -> {
+                    // Sync step 1: pan angle (1 byte, 0-180). Then read tilt.
+                    if (status != BluetoothGatt.GATT_SUCCESS || value.size != 1) {
                         releaseConnection("Position sync failed")
                         return@post
                     }
-                    val h1 = (value[0].toInt() and 0xFF) or
-                            ((value[1].toInt() and 0xFF) shl 8)
-                    val h2 = (value[2].toInt() and 0xFF) or
-                            ((value[3].toInt() and 0xFF) shl 8)
-                    if (h1 !in 1100..1900 || h2 !in 600..900) {
-                        Log.e("SunflowerBLE", "Invalid positions: H1=$h1, H2=$h2")
+                    syncedPan = value[0].toInt() and 0xFF
+                    if (!startRead(gatt, servoBUuid)) {
+                        releaseConnection("Position sync failed")
+                    }
+                    return@post
+                }
+                servoBUuid -> {
+                    // Sync step 2: tilt angle. Both known, so report them and start telemetry.
+                    if (status != BluetoothGatt.GATT_SUCCESS || value.size != 1) {
                         releaseConnection("Position sync failed")
                         return@post
                     }
-                    Log.d("SunflowerBLE", "Received positions: H1=$h1, H2=$h2")
+                    val tilt = value[0].toInt() and 0xFF
+                    Log.d("SunflowerBLE", "Received angles: pan=$syncedPan, tilt=$tilt")
                     positionsSynced = true
-                    onPositionsReceived(h1, h2)
+                    onPositionsReceived(syncedPan, tilt)
                     updateStatus("Connected - Services discovered")
                     // Start telemetry immediately after position synchronization.
                     nextTelemetryRead = solarUuid
@@ -278,18 +300,32 @@ class BleManager(
     // Servo writes take priority over any telemetry read not yet submitted.
     private fun processNextOperation() {
         val gatt = bluetoothGatt ?: return
-        if (!positionsSynced || activeRead != null || activeWrite != null) return
+        if (!positionsSynced || activeRead != null || activeWrite != null || activeModeWrite != null) return
+
+        // Mode change goes out before any servo move.
+        val manual = pendingMode
+        if (manual != null) {
+            pendingMode = null
+            activeModeWrite = manual
+            if (writeBytes(gatt, modeUuid, byteArrayOf(if (manual) 1 else 0))) {
+                startTimeout()
+                return
+            }
+            activeModeWrite = null
+            onModeWriteResult(manual, false)
+        }
 
         val command = pendingWrite
         if (command != null) {
             pendingWrite = null
             activeWrite = command
-            if (startServoWrite(gatt, command)) {
+            val servoUuid = if (command.id == 0) servoAUuid else servoBUuid
+            if (writeBytes(gatt, servoUuid, byteArrayOf(command.angle.toByte()))) {
                 startTimeout()
                 return
             }
             activeWrite = null
-            onServoWriteResult(command.id, command.pulseUs, false)
+            onServoWriteResult(command.id, command.angle, false)
         }
 
         // At most two reads per cycle; continue even if one read fails to start.
@@ -306,32 +342,31 @@ class BleManager(
         }
     }
 
-    fun sendServoCommand(servoId: Int, pulseUs: Int): Boolean {
+    // Manual control: target angle 0-180 deg for Servo A (id 0, pan) or Servo B (id 1, tilt).
+    fun sendServoCommand(servoId: Int, angle: Int): Boolean {
         if (!positionsSynced || bluetoothGatt == null ||
             pendingWrite != null || activeWrite != null
         ) return false
-
-        val valid = when (servoId) {
-            0 -> pulseUs in 1100..1900
-            1 -> pulseUs in 600..900
-            else -> false
-        }
-        if (!valid) return false
-        pendingWrite = ServoCommand(servoId, pulseUs)
+        if (servoId !in 0..1 || angle !in 0..180) return false
+        pendingWrite = ServoCommand(servoId, angle)
         // Defer processing so the UI can mark its command as pending first.
         handler.post { processNextOperation() }
         return true
     }
 
+    // Manual switch: true = manual (app steers), false = auto (firmware tracker steers).
+    fun setMode(manual: Boolean): Boolean {
+        if (!positionsSynced || bluetoothGatt == null) return false
+        pendingMode = manual
+        handler.post { processNextOperation() }
+        return true
+    }
+
+    // Write raw bytes to one characteristic of the Sunflower service.
     @Suppress("DEPRECATION")
-    private fun startServoWrite(gatt: BluetoothGatt, command: ServoCommand): Boolean {
-        val characteristic = gatt.getService(serviceUuid)?.getCharacteristic(servoUuid)
+    private fun writeBytes(gatt: BluetoothGatt, uuid: UUID, data: ByteArray): Boolean {
+        val characteristic = gatt.getService(serviceUuid)?.getCharacteristic(uuid)
             ?: return false
-        val data = byteArrayOf(
-            command.id.toByte(),
-            (command.pulseUs and 0xFF).toByte(),
-            ((command.pulseUs shr 8) and 0xFF).toByte()
-        )
         return if (Build.VERSION.SDK_INT >= 33) {
             gatt.writeCharacteristic(characteristic, data,
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
@@ -349,6 +384,8 @@ class BleManager(
         activeRead = null
         activeWrite = null
         pendingWrite = null
+        pendingMode = null
+        activeModeWrite = null
         nextTelemetryRead = null
         val gatt = bluetoothGatt
         bluetoothGatt = null
