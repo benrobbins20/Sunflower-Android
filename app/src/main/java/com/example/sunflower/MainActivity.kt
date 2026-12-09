@@ -176,14 +176,14 @@ class MainActivity : ComponentActivity() {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Button(
-                                onClick = { moveServo(0, stepSize) },
-                                enabled = controlsEnabled && h1Position < h1Max,
+                                onClick = { moveServo(0, -stepSize) },              // <- pan down (left)
+                                enabled = controlsEnabled && h1Position > h1Min,
                                 modifier = Modifier.size(80.dp, 60.dp)
                             ) { Text("←") }
                             Spacer(Modifier.width(48.dp))
                             Button(
-                                onClick = { moveServo(0, -stepSize) },
-                                enabled = controlsEnabled && h1Position > h1Min,
+                                onClick = { moveServo(0, stepSize) },               // → : pan up (right)
+                                enabled = controlsEnabled && h1Position < h1Max,
                                 modifier = Modifier.size(80.dp, 60.dp)
                             ) { Text("→") }
                         }
