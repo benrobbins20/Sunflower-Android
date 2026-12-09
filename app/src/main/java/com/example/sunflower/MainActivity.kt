@@ -7,6 +7,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -14,34 +15,33 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private lateinit var bleManager: BleManager
 
+    private data class Jog(val servoId: Int, val positive: Boolean)
+
     private var status by mutableStateOf("Disconnected")
-    private var moving by mutableStateOf(false)
-    private var commandPending by mutableStateOf(false)
     private var positionsSynced by mutableStateOf(false)
     private var manualMode by mutableStateOf(false)   // firmware Mode: false = auto tracker, true = app steers
+    private var activeJog by mutableStateOf<Jog?>(null)
 
+    // Servo angles in degrees (firmware Servo A = pan/H1, Servo B = tilt/H2).
     private var h1Position by mutableStateOf(0)
     private var h2Position by mutableStateOf(0)
 
     // Null means no valid measurement is currently available.
-    // Firmware units: mV, mA, mW; photodiodes are in mV.
+    // Firmware units: mV, mA, mW; photodiodes and battery are in mV.
     private var solarMeasurements by mutableStateOf<FloatArray?>(null)
     private var photodiodeMeasurements by mutableStateOf<FloatArray?>(null)
-
-    // Servo angles in degrees (firmware Servo A = pan/H1, Servo B = tilt/H2).
-    // Narrow these to the linkage's safe range once the mechanism is built.
-    private val h1Min = 0
-    private val h1Max = 180
-    private val h2Min = 0
-    private val h2Max = 180
-    private val stepSize = 5
+    private var batteryVoltage by mutableStateOf<Float?>(null)
 
     private val permissions = arrayOf(
         Manifest.permission.BLUETOOTH_SCAN,
@@ -51,11 +51,8 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        if (permissions.all { results[it] == true }) {
-            bleManager.startScan()
-        } else {
-            status = "Bluetooth permissions denied"
-        }
+        if (permissions.all { results[it] == true }) bleManager.startScan()
+        else status = "Bluetooth permissions denied"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,10 +64,11 @@ class MainActivity : ComponentActivity() {
                 status = newStatus
                 if (newStatus != "Connected - Services discovered") {
                     positionsSynced = false
-                    commandPending = false
+                    activeJog = null
                     manualMode = false   // firmware returns to auto on disconnect
                     solarMeasurements = null
                     photodiodeMeasurements = null
+                    batteryVoltage = null
                 }
             },
             onPositionsReceived = { h1, h2 ->
@@ -80,15 +78,13 @@ class MainActivity : ComponentActivity() {
             },
             onSolarReceived = { values -> solarMeasurements = values },
             onPhotodiodesReceived = { values -> photodiodeMeasurements = values },
+            onBatteryReceived = { mv -> batteryVoltage = mv },
             onServoWriteResult = { servoId, angle, success ->
-                commandPending = false
                 if (success) {
                     when (servoId) {
                         0 -> h1Position = angle
                         1 -> h2Position = angle
                     }
-                    // Begin the original movement delay after the write completes.
-                    moving = true
                 } else {
                     Toast.makeText(this, "Command submission failed", Toast.LENGTH_SHORT).show()
                 }
@@ -103,23 +99,14 @@ class MainActivity : ComponentActivity() {
         )
 
         setContent {
-            LaunchedEffect(moving) {
-                if (moving) {
-                    delay(1000L)
-                    moving = false
-                }
-            }
-
             val connected = status == "Connected - Services discovered" && positionsSynced
-            val controlsEnabled = connected && manualMode && !moving && !commandPending
+            val controlsEnabled = connected && manualMode
 
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(24.dp),
+                        modifier = Modifier.fillMaxSize()
+                            .verticalScroll(rememberScrollState()).padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text("Sunflower", style = MaterialTheme.typography.headlineLarge)
@@ -129,13 +116,13 @@ class MainActivity : ComponentActivity() {
 
                         Button(
                             onClick = { findSunflower() },
-                            enabled = status == "Disconnected" ||
-                                    status.contains("failed") || status.contains("denied") ||
-                                    status == "Bluetooth unavailable"
+                            enabled = status == "Disconnected" || status.contains("failed") ||
+                                    status.contains("denied") || status == "Bluetooth unavailable"
                         ) { Text("Find Sunflower") }
 
                         Button(
                             onClick = {
+                                endJog()
                                 positionsSynced = false
                                 bleManager.disconnect()
                             },
@@ -159,40 +146,26 @@ class MainActivity : ComponentActivity() {
                                             Toast.LENGTH_SHORT).show()
                                     }
                                 },
-                                enabled = connected && !commandPending
+                                enabled = connected && activeJog == null
                             )
                         }
+                        Text("Press and hold an arrow to move; release to stop.",
+                            style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(12.dp))
 
-                        Button(
-                            onClick = { moveServo(1, stepSize) },
-                            enabled = controlsEnabled && h2Position < h2Max,
-                            modifier = Modifier.size(80.dp, 60.dp)
-                        ) { Text("↑") }
-
+                        // Direction mapping matches the mechanism: up/right = angle up.
+                        JogButton("↑", "Tilt up", Jog(1, true), controlsEnabled)
                         Spacer(Modifier.height(8.dp))
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Button(
-                                onClick = { moveServo(0, -stepSize) },              // <- pan down (left)
-                                enabled = controlsEnabled && h1Position > h1Min,
-                                modifier = Modifier.size(80.dp, 60.dp)
-                            ) { Text("←") }
+                            JogButton("←", "Pan left", Jog(0, false), controlsEnabled)
                             Spacer(Modifier.width(48.dp))
-                            Button(
-                                onClick = { moveServo(0, stepSize) },               // → : pan up (right)
-                                enabled = controlsEnabled && h1Position < h1Max,
-                                modifier = Modifier.size(80.dp, 60.dp)
-                            ) { Text("→") }
+                            JogButton("→", "Pan right", Jog(0, true), controlsEnabled)
                         }
                         Spacer(Modifier.height(8.dp))
-                        Button(
-                            onClick = { moveServo(1, -stepSize) },
-                            enabled = controlsEnabled && h2Position > h2Min,
-                            modifier = Modifier.size(80.dp, 60.dp)
-                        ) { Text("↓") }
+                        JogButton("↓", "Tilt down", Jog(1, false), controlsEnabled)
 
                         Spacer(Modifier.height(12.dp))
                         if (positionsSynced) {
@@ -202,10 +175,15 @@ class MainActivity : ComponentActivity() {
                             Text("Pan (H1): Unknown")
                             Text("Tilt (H2): Unknown")
                         }
-                        if (commandPending) Text("Sending command...")
-                        if (moving) Text("Waiting for movement...")
+                        if (activeJog != null) Text("Moving...")
 
                         Spacer(Modifier.height(20.dp))
+                        HorizontalDivider()
+                        Spacer(Modifier.height(16.dp))
+
+                        Text("Battery", style = MaterialTheme.typography.titleLarge)
+                        MeasurementRow("Battery voltage", formatValue(batteryVoltage, "mV"))
+                        Spacer(Modifier.height(16.dp))
                         HorizontalDivider()
                         Spacer(Modifier.height(16.dp))
 
@@ -214,6 +192,9 @@ class MainActivity : ComponentActivity() {
                         MeasurementRow("Voltage", formatValue(solarMeasurements?.getOrNull(0), "mV"))
                         MeasurementRow("Current", formatValue(solarMeasurements?.getOrNull(1), "mA"))
                         MeasurementRow("Power", formatValue(solarMeasurements?.getOrNull(2), "mW"))
+                        // One-hour projection at the latest measured power, not integrated energy.
+                        MeasurementRow("Estimated energy in 1 hour",
+                            formatValue(solarMeasurements?.getOrNull(2), "mWh"))
 
                         Spacer(Modifier.height(16.dp))
                         HorizontalDivider()
@@ -229,6 +210,65 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    @Composable
+    private fun JogButton(label: String, description: String, jog: Jog, controlsEnabled: Boolean) {
+        val pressed = activeJog == jog
+        // The currently held button stays enabled through recomposition so its
+        // pointer handler is not cancelled simply because movement started.
+        val enabled = controlsEnabled && (activeJog == null || pressed)
+        val colors = MaterialTheme.colorScheme
+        Surface(
+            modifier = Modifier.size(80.dp, 60.dp)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = description
+                }
+                .pointerInput(jog, enabled) {
+                    if (!enabled) return@pointerInput
+                    detectTapGestures(onPress = {
+                        if (beginJog(jog)) {
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                // Release, cancelled gesture, or removed composable.
+                                endJog(jog)
+                            }
+                        }
+                    })
+                },
+            shape = MaterialTheme.shapes.large,
+            color = when {
+                pressed -> colors.primaryContainer
+                enabled -> colors.primary
+                else -> colors.surfaceVariant
+            },
+            contentColor = when {
+                pressed -> colors.onPrimaryContainer
+                enabled -> colors.onPrimary
+                else -> colors.onSurfaceVariant
+            }
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(label, style = MaterialTheme.typography.headlineSmall)
+            }
+        }
+    }
+
+    private fun beginJog(jog: Jog): Boolean {
+        if (activeJog != null || !positionsSynced || !manualMode ||
+            status != "Connected - Services discovered") return false
+        if (!bleManager.startJog(jog.servoId, jog.positive)) return false
+        activeJog = jog
+        return true
+    }
+
+    private fun endJog(expected: Jog? = null) {
+        val jog = activeJog ?: return
+        if (expected != null && expected != jog) return
+        activeJog = null
+        bleManager.stopJog(jog.servoId)
     }
 
     @Composable
@@ -248,22 +288,6 @@ class MainActivity : ComponentActivity() {
         return String.format(Locale.US, "%.2f %s", value, unit)
     }
 
-    private fun moveServo(servoId: Int, delta: Int) {
-        if (moving || commandPending || !positionsSynced ||
-            status != "Connected - Services discovered"
-        ) return
-        val target = when (servoId) {
-            0 -> (h1Position + delta).coerceIn(h1Min, h1Max)
-            1 -> (h2Position + delta).coerceIn(h2Min, h2Max)
-            else -> return
-        }
-        if (bleManager.sendServoCommand(servoId, target)) {
-            commandPending = true
-        } else {
-            Toast.makeText(this, "Command submission failed", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     private fun findSunflower() {
         positionsSynced = false
         val permissionsGranted = permissions.all {
@@ -273,8 +297,13 @@ class MainActivity : ComponentActivity() {
         else permissionLauncher.launch(permissions)
     }
 
+    override fun onPause() {
+        if (::bleManager.isInitialized) endJog()
+        super.onPause()
+    }
+
     override fun onDestroy() {
-        bleManager.close()
+        if (::bleManager.isInitialized) bleManager.close()
         super.onDestroy()
     }
 }
